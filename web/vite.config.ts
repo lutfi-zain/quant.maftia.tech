@@ -8,7 +8,6 @@ export default defineConfig({
 		host: "0.0.0.0",
 		allowedHosts: true,
 		hmr: {
-			host: "quant.membran.app",
 			port: 443,
 			protocol: "wss",
 		},
