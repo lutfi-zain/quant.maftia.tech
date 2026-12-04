@@ -119,9 +119,13 @@ def main():
     print(f"6. Compiling interactive bento dashboard to {dashboard_path}...")
     generate_dashboard_html(df_7b_bt, metrics_7b, output_path=dashboard_path)
 
-    # 10. Open in Google Chrome as per project rules
-    print("7. Launching Google Chrome to display the interactive dashboard...")
+    # 10. Open in Google Chrome as per project rules (skipped for headless pipeline runs)
     abs_path = os.path.abspath(dashboard_path)
+    if os.environ.get("ICHIMOKU_NO_BROWSER") == "1":
+        print(f"7. ICHIMOKU_NO_BROWSER=1 set - skipping browser launch. Dashboard at {abs_path}")
+        return
+
+    print("7. Launching Google Chrome to display the interactive dashboard...")
     try:
         subprocess.Popen(["google-chrome", f"file://{abs_path}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("Dashboard opened successfully in Google Chrome.")
