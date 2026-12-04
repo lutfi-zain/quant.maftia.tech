@@ -8,7 +8,7 @@ export default defineConfig({
 		host: "0.0.0.0",
 		allowedHosts: true,
 		hmr: {
-			port: 443,
+			clientPort: 443,
 			protocol: "wss",
 		},
 		proxy: {
