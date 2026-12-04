@@ -12,7 +12,7 @@ class TerminalPriceRatioComponent(BaseComponent):
         # Fetch full history to compute cumulative sum correctly
         df_cdd = fetch_series("coindays_destroyed_sum_24h")
         df_p = fetch_series("price")
-        df_sup = fetch_series("supply")
+        df_sup = fetch_series("circulating_supply")
         
         if df_cdd.empty or df_p.empty or df_sup.empty:
             return pd.DataFrame()

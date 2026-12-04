@@ -11,7 +11,7 @@ def run_all(db_path: str = "database/metrics.db", rebuild: bool = False, metric_
     # Pre-load CVSC cache for DR-immune indicator components
     try:
         from quant.components.normalization import load_cvsc_cache
-        load_cvsc_cache()
+        load_cvsc_cache(db_path=db_path)
     except Exception as e:
         logger.warning(f"Failed to pre-load CVSC cache: {e}")
     
@@ -50,7 +50,13 @@ def run_all(db_path: str = "database/metrics.db", rebuild: bool = False, metric_
                 "status": "error",
                 "message": f"Exception: {type(e).__name__}: {str(e)}"
             })
-            
+
+    try:
+        from quant.components.normalization import log_cvsc_fallback_summary
+        log_cvsc_fallback_summary()
+    except Exception:
+        pass
+
     return results
 
 def print_summary(results: list[dict]):

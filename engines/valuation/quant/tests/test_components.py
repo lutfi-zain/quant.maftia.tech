@@ -218,21 +218,28 @@ def test_terminal_price_ratio_component(mock_fetch, test_db):
     mock_fetch.side_effect = [
         pd.DataFrame([{"date": "2025-06-01", "value": 6000000.0}]), # coindays_destroyed
         pd.DataFrame([{"date": "2025-06-01", "value": 40000.0}]),   # price
-        pd.DataFrame([{"date": "2025-06-01", "value": 19000000.0}]) # supply
+        pd.DataFrame([{"date": "2025-06-01", "value": 19000000.0}]) # circulating_supply
     ]
     
     res = comp.run_pipeline(full_rebuild=True)
     assert res["status"] == "success"
     assert res["rows_stored"] == 1
+    assert [call.args[0] for call in mock_fetch.call_args_list] == [
+        "coindays_destroyed_sum_24h",
+        "price",
+        "circulating_supply",
+    ]
     
     # transferred_price = (6000000 * 40000) / (1 * 19000000) = 240000 / 19 = 12631.5789
     # terminal_price = transferred_price * 21 = 265263.15789
-    # raw_value = price / terminal_price = 40000 / 265263.15789 = 0.15079
+    # raw_value = (price - terminal_price) / terminal_price = -0.8492063492
+    terminal_price = ((6000000.0 * 40000.0) / 19000000.0) * 21.0
+    expected_raw = (40000.0 - terminal_price) / terminal_price
     conn = sqlite3.connect(test_db)
     row = conn.execute("SELECT raw_value, normalized_value FROM timeseries_metrics WHERE metric_name = 'terminal_price_ratio'").fetchone()
     conn.close()
     
-    assert row[0] == pytest.approx(40000.0 / ( ( (6000000.0 * 40000.0) / 19000000.0 ) * 21.0 ))
+    assert row[0] == pytest.approx(expected_raw)
 
 @patch('quant.components.unrealized_sell_risk.fetch_series')
 def test_unrealized_sell_risk_component(mock_fetch, test_db):

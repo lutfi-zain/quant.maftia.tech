@@ -45,7 +45,7 @@ def test_fetch_series_ohlc(mock_get):
     mock_resp.json.return_value = [[10, 12, 9, 11], [11, 15, 11, 14]]
     mock_get.return_value = mock_resp
 
-    df = fetch_series("price_ohlc_cents", index="day1")
+    df = fetch_series("price_ohlc", index="day1")
     assert len(df) == 2
     assert "open" in df.columns
     assert "high" in df.columns

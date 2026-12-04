@@ -86,7 +86,7 @@ def get_checkonchain_data():
     raise ValueError("Could not find 'AVIV Z-Score' trace in Checkonchain data")
 
 def get_bitview_unclamped_data():
-    url = "https://bitview.space/api/series/aviv_ratio/day1/data"
+    url = "https://bitview.space/api/series/aviv/day1/data"
     print(f"Fetching raw AVIV from {url}...")
     resp = requests.get(url)
     resp.raise_for_status()
@@ -127,7 +127,7 @@ def main():
     history = []
     
     # Need original raw data mapping
-    url = "https://bitview.space/api/series/aviv_ratio/day1/data"
+    url = "https://bitview.space/api/series/aviv/day1/data"
     resp = requests.get(url)
     raw_data = resp.json()
     start_date = datetime(2009, 1, 3)

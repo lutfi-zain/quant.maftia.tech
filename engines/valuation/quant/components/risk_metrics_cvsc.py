@@ -25,14 +25,17 @@ class RiskMetricsCvscComponent(BaseComponent):
         df["risk_raw"] = (df["value_mc"] - df["value_rc"]) / df["value_rc"].replace(0, float("nan"))
 
         # Divide by CVSC_norm
-        df["cvsc_norm"] = df["date"].apply(lambda d: compute_cvsc_norm(d))
+        df["cvsc_norm"] = df["date"].apply(lambda d: compute_cvsc_norm(d, db_path=self.db_path))
         df["raw_value"] = df["risk_raw"] / df["cvsc_norm"]
         df["btc_price"] = float("nan")
 
+        self._incremental_start_date = None
         if not full_rebuild:
             start_date = self.get_latest_date()
             if start_date:
-                df = df[df["date"] > start_date]
+                if not (df["date"] > start_date).any():
+                    return df.iloc[0:0]
+                self._incremental_start_date = start_date
 
         return df
 
@@ -47,10 +50,9 @@ class RiskMetricsCvscComponent(BaseComponent):
         return self._default_store(df)
 
     def rescale(self, df: pd.DataFrame) -> pd.DataFrame:
-        from quant.components.normalization import expanding_window_rescale
-        if 'normalized_value' in df.columns:
-            df['normalized_value'] = expanding_window_rescale(df['normalized_value'].fillna(0))
-        return df
+        from quant.components.normalization import rescale_with_causal_history
+        start_date = getattr(self, "_incremental_start_date", None)
+        return rescale_with_causal_history(df, start_date=start_date)
 
     def run_pipeline(self, full_rebuild: bool = False) -> dict:
         return self._default_run_pipeline(full_rebuild=full_rebuild)

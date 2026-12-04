@@ -89,7 +89,7 @@ print("Fetching on-chain data from bitview.space API...")
 try:
     lth_supply = fetch_series('lth_supply', start_date='2010-01-01')
     sth_supply = fetch_series('sth_supply', start_date='2010-01-01')
-    total_supply = fetch_series('supply', start_date='2010-01-01')
+    total_supply = fetch_series('circulating_supply', start_date='2010-01-01')
     realized_cap = fetch_series('realized_cap', start_date='2010-01-01')
     coindays_destroyed_1m = fetch_series('coindays_destroyed_sum_1m', start_date='2010-01-01')
 

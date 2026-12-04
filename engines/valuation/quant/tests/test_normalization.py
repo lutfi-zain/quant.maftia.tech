@@ -240,3 +240,185 @@ def test_rescale_degenerate_series():
     assert rescaled_mixed.iloc[250] != 0.0
 
 
+def test_cvsc_stale_cache_refresh_and_fallback(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    import pandas as pd
+    import quant.components.normalization as norm_mod
+
+    db_file = str(tmp_path / "test_cvsc_ttl.db")
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE cvsc_cache (date TEXT PRIMARY KEY, cvsc_value REAL, fetched_at TEXT)")
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    conn.execute(
+        "INSERT INTO cvsc_cache (date, cvsc_value, fetched_at) VALUES (?, ?, ?)",
+        ("2026-07-29", 9.26e16, stale_ts),
+    )
+    conn.commit()
+    conn.close()
+
+    # 1. Stale cache (>12h) triggers live API fetch and merges back to SQLite
+    norm_mod._cvsc_cache = None
+    fresh_df = pd.DataFrame([
+        {"date": "2026-07-29T00:00:00Z", "value": 9.26e16},
+        {"date": "2026-12-04T00:00:00Z", "value": 1.004e17},
+    ])
+    with patch("quant.components.bitview_client.fetch_series", return_value=fresh_df) as mock_fetch:
+        norm_mod.load_cvsc_cache(db_path=db_file, max_age_hours=12.0)
+        assert mock_fetch.call_count == 1
+        assert norm_mod._cvsc_cache["2026-12-04"] == pytest.approx(1.004e17)
+        assert norm_mod._cvsc_cache["2026-07-29"] == pytest.approx(9.26e16)
+
+    # 2. Fresh cache (<12h) reuses SQLite without hitting API
+    norm_mod._cvsc_cache = None
+    with patch("quant.components.bitview_client.fetch_series") as mock_fetch:
+        norm_mod.load_cvsc_cache(db_path=db_file, max_age_hours=12.0)
+        mock_fetch.assert_not_called()
+
+    # 3. force_refresh=True bypasses fresh cache and hits API
+    with patch("quant.components.bitview_client.fetch_series", return_value=fresh_df) as mock_fetch:
+        norm_mod.load_cvsc_cache(db_path=db_file, max_age_hours=12.0, force_refresh=True)
+        assert mock_fetch.call_count == 1
+
+    # 4. Stale cache + API failure falls back to stale SQLite cache
+    conn = sqlite3.connect(db_file)
+    conn.execute("UPDATE cvsc_cache SET fetched_at = ?", (stale_ts,))
+    conn.commit()
+    conn.close()
+    norm_mod._cvsc_cache = None
+    with patch("quant.components.bitview_client.fetch_series", side_effect=RuntimeError("API down")):
+        norm_mod.load_cvsc_cache(db_path=db_file, max_age_hours=12.0)
+        assert norm_mod._cvsc_cache["2026-07-29"] == pytest.approx(9.26e16)
+        assert norm_mod._cvsc_cache["2026-12-04"] == pytest.approx(1.004e17)
+
+
+def test_cvsc_fallback_logging_throttled(caplog):
+    import logging
+    import quant.components.normalization as norm_mod
+
+    norm_mod._cvsc_cache = {}
+    norm_mod.reset_cvsc_fallback_tracking()
+
+    with caplog.at_level(logging.DEBUG, logger="quant.components.normalization"):
+        for d in ["2017-11-13", "2017-11-14", "2017-11-15", "2017-11-13"]:
+            val = norm_mod.compute_cvsc_norm(d)
+            assert val >= 10.0
+
+        # Per-date logs must be DEBUG, not WARNING
+        warn_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warn_records) == 0
+
+        count = norm_mod.log_cvsc_fallback_summary()
+        assert count == 3
+        # Second call in same run emits nothing
+        assert norm_mod.log_cvsc_fallback_summary() == 3
+
+        warn_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warn_records) == 1
+        assert "3 distinct date(s)" in warn_records[0].message
+        assert "2017-11-13 to 2017-11-15" in warn_records[0].message
+
+
+def test_incremental_vs_full_rebuild_rescaling_parity(tmp_path):
+    from datetime import date, timedelta
+    from unittest.mock import patch
+    import numpy as np
+    import pandas as pd
+    import quant.components.normalization as norm_mod
+    from quant.components.mvrv_z_cvsc import MvrvZCvscComponent
+    from quant.components.two_year_ma_rcap import TwoYearMaRcapComponent
+
+    n_days = 420
+    start = date(2024, 1, 1)
+    dates = [(start + timedelta(days=i)).strftime("%Y-%m-%dT00:00:00Z") for i in range(n_days)]
+    rng = np.random.default_rng(7)
+    prices = 40000.0 * np.cumprod(1.0 + rng.normal(0.001, 0.02, n_days))
+    mc = prices * 19_500_000.0
+    rc = mc * (0.65 + 0.15 * np.sin(np.linspace(0, 6, n_days)))
+
+    norm_mod._cvsc_cache = {d[:10]: 9.0e16 for d in dates}
+
+    def setup_db(path: str):
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE metric_config (metric_name TEXT PRIMARY KEY, "
+            "t_minus_2 REAL, t_minus_1 REAL, t_zero REAL, t_plus_1 REAL, t_plus_2 REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE timeseries_metrics (date TEXT, metric_name TEXT, "
+            "raw_value REAL, normalized_value REAL, btc_price REAL, PRIMARY KEY (metric_name, date))"
+        )
+        conn.execute(
+            "INSERT INTO metric_config VALUES ('mvrv_z_cvsc', 0.44, 0.14, NULL, 0.01, -0.02)"
+        )
+        conn.execute(
+            "INSERT INTO metric_config VALUES ('two_year_ma_rcap', 15.0, 1.39, NULL, 0.05, -0.45)"
+        )
+        conn.commit()
+        conn.close()
+
+    db_full = str(tmp_path / "full.db")
+    db_inc = str(tmp_path / "inc.db")
+    setup_db(db_full)
+    setup_db(db_inc)
+
+    df_mc = pd.DataFrame({"date": dates, "value": mc})
+    df_rc = pd.DataFrame({"date": dates, "value": rc})
+    df_p = pd.DataFrame({"date": dates, "value": prices})
+
+    # Test MvrvZCvscComponent: full rebuild vs initial 415d + incremental 5d
+    with patch("quant.components.mvrv_z_cvsc.fetch_series", side_effect=[df_mc, df_rc, df_p]):
+        MvrvZCvscComponent(db_path=db_full).run_pipeline(full_rebuild=True)
+
+    with patch(
+        "quant.components.mvrv_z_cvsc.fetch_series",
+        side_effect=[df_mc.iloc[:415], df_rc.iloc[:415], df_p.iloc[:415]],
+    ):
+        MvrvZCvscComponent(db_path=db_inc).run_pipeline(full_rebuild=True)
+
+    with patch("quant.components.mvrv_z_cvsc.fetch_series", side_effect=[df_mc, df_rc, df_p]):
+        res_inc = MvrvZCvscComponent(db_path=db_inc).run_pipeline(full_rebuild=False)
+        assert res_inc["rows_stored"] == 5
+
+    c1 = sqlite3.connect(db_full)
+    c2 = sqlite3.connect(db_inc)
+    r_full = c1.execute("SELECT date, normalized_value FROM timeseries_metrics WHERE metric_name='mvrv_z_cvsc' ORDER BY date").fetchall()
+    r_inc = c2.execute("SELECT date, normalized_value FROM timeseries_metrics WHERE metric_name='mvrv_z_cvsc' ORDER BY date").fetchall()
+    c1.close()
+    c2.close()
+    assert len(r_full) == len(r_inc) == n_days
+    for (d1, v1), (d2, v2) in zip(r_full, r_inc):
+        assert d1 == d2
+        assert v2 == pytest.approx(v1, abs=1e-12)
+
+    # Test TwoYearMaRcapComponent: full rebuild vs initial 415d + incremental 5d + zero-lookahead
+    with patch("quant.components.two_year_ma_rcap.fetch_series", return_value=df_p):
+        TwoYearMaRcapComponent(db_path=db_full).run_pipeline(full_rebuild=True)
+
+    with patch("quant.components.two_year_ma_rcap.fetch_series", return_value=df_p.iloc[:415]):
+        TwoYearMaRcapComponent(db_path=db_inc).run_pipeline(full_rebuild=True)
+
+    with patch("quant.components.two_year_ma_rcap.fetch_series", return_value=df_p):
+        res_2y = TwoYearMaRcapComponent(db_path=db_inc).run_pipeline(full_rebuild=False)
+        assert res_2y["rows_stored"] == 5
+
+    c1 = sqlite3.connect(db_full)
+    c2 = sqlite3.connect(db_inc)
+    y_full = c1.execute("SELECT date, normalized_value FROM timeseries_metrics WHERE metric_name='two_year_ma_rcap' ORDER BY date").fetchall()
+    y_inc = c2.execute("SELECT date, normalized_value FROM timeseries_metrics WHERE metric_name='two_year_ma_rcap' ORDER BY date").fetchall()
+    c1.close()
+    c2.close()
+    assert len(y_full) == len(y_inc) == n_days - 364
+    for (d1, v1), (d2, v2) in zip(y_full, y_inc):
+        assert d1 == d2
+        assert v2 == pytest.approx(v1, abs=1e-12)
+
+    # Zero-lookahead check: mutating future prices on last 3 days must NOT change day -4
+    df_p_future = df_p.copy()
+    df_p_future.loc[df_p_future.index[-3:], "value"] = 999999.0
+    comp_caus = TwoYearMaRcapComponent(db_path=db_full)
+    with patch("quant.components.two_year_ma_rcap.fetch_series", return_value=df_p_future):
+        df_mut = comp_caus.rescale(comp_caus.normalize(comp_caus.fetch_data(full_rebuild=True)))
+    assert df_mut.iloc[-4]["normalized_value"] == pytest.approx(y_full[-4][1], abs=1e-12)
+
+

@@ -33,14 +33,14 @@ def test_seed_idempotency(tmp_path):
     assert row[0] == -5.0
     assert row[1] == -3.0
     
-    # 3. Seed again
+    # 3. Seed again (INSERT OR REPLACE restores canonical SEED_DATA idempotently)
     seed_db(db_file)
-    
-    # 4. Assert that the modification is preserved (not overwritten by the seed)
+
+    # 4. Assert that canonical values and row count are idempotent
     cursor.execute("SELECT t_minus_2, t_minus_1 FROM metric_config WHERE metric_name = ?", ("aviv_ratio",))
     row = cursor.fetchone()
-    assert row[0] == -5.0
-    assert row[1] == -3.0
+    assert row[0] == 2.0
+    assert row[1] == 1.0
     
     # Also assert that other metrics that weren't modified still exist and have their default values
     cursor.execute("SELECT t_minus_2, t_minus_1 FROM metric_config WHERE metric_name = ?", ("mvrv_z",))

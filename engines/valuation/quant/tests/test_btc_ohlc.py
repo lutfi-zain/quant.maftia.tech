@@ -1,13 +1,59 @@
 import pytest
 import sqlite3
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 from database.db import get_connection
-from quant.btc_ohlc import run_pipeline
+from quant.btc_ohlc import run_pipeline, fetch_bitview_ohlc, parse_price_ohlc_rows
+from quant.fetch_bitview_price import fetch_ohlc as fetch_standalone_ohlc
+
 
 @pytest.fixture
 def temp_db(tmp_path):
     db_file = str(tmp_path / "test_ohlc.db")
     return db_file
+
+
+def test_parse_price_ohlc_rows_usd_and_anchor():
+    # Index 0 is 2009-01-01 (zero close -> skipped), index 1 is None (skipped),
+    # index 2 is 2009-01-03 with USD floats that must NOT be divided by 100.0
+    payload = [
+        [0, 0, 0, 0],
+        [None, None, None, None],
+        [53275.72, 53500.00, 52564.24, 53100.50],
+    ]
+    rows = parse_price_ohlc_rows(payload)
+    assert len(rows) == 1
+    assert rows[0]["date"] == "2009-01-03T00:00:00Z"
+    assert rows[0]["open"] == pytest.approx(53275.72)
+    assert rows[0]["high"] == pytest.approx(53500.00)
+    assert rows[0]["low"] == pytest.approx(52564.24)
+    assert rows[0]["close"] == pytest.approx(53100.50)
+
+
+@patch("quant.btc_ohlc.requests.get")
+def test_fetch_bitview_ohlc_uses_price_ohlc_usd(mock_get):
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = [[0, 0, 0, 0], [81245.59, 81315.78, 79564.22, 80518.99]]
+    mock_get.return_value = mock_resp
+
+    rows = fetch_bitview_ohlc()
+    assert mock_get.call_args[0][0].endswith("/series/price_ohlc/day1/data")
+    assert len(rows) == 1
+    assert rows[0]["date"] == "2009-01-02T00:00:00Z"
+    assert rows[0]["close"] == pytest.approx(80518.99)
+
+
+@patch("quant.fetch_bitview_price.requests.get")
+def test_fetch_bitview_price_standalone_usd_and_anchor(mock_get):
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = [[0, 0, 0, 0], [53275.72, 53275.72, 52564.24, 52564.24]]
+    mock_get.return_value = mock_resp
+
+    rows = fetch_standalone_ohlc()
+    assert mock_get.call_args[0][0].endswith("/series/price_ohlc/day1/data")
+    assert len(rows) == 1
+    assert rows[0]["date"] == "2009-01-02T00:00:00Z"
+    assert rows[0]["open"] == pytest.approx(53275.72)
+    assert rows[0]["close"] == pytest.approx(52564.24)
 
 @patch('quant.btc_ohlc.fetch_bitview_ohlc')
 def test_btc_ohlc_incremental_pipeline(mock_fetch, temp_db):

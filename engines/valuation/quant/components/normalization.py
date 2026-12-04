@@ -1,5 +1,6 @@
 import math
 import sqlite3
+import numpy as np
 import pandas as pd
 
 from datetime import datetime, timezone
@@ -7,10 +8,42 @@ import logging
 
 logger = logging.getLogger(__name__)
 _cvsc_cache: dict[str, float] | None = None
+_cvsc_fallback_dates: set[str] = set()
+_cvsc_fallback_warned: bool = False
 
 
-def _load_cvsc_from_sqlite(db_path: str = "database/metrics.db") -> dict[str, float]:
-    """Reads the cvsc_cache SQLite table into a dict."""
+def reset_cvsc_fallback_tracking() -> None:
+    """Resets per-run CVSC approximation fallback tracking."""
+    global _cvsc_fallback_dates, _cvsc_fallback_warned
+    _cvsc_fallback_dates = set()
+    _cvsc_fallback_warned = False
+
+
+def log_cvsc_fallback_summary() -> int:
+    """
+    Emits at most ONE summary WARNING per run/reset when the CVSC approximation
+    fallback was used, reporting total distinct dates and date range.
+    Returns the number of distinct fallback dates recorded.
+    """
+    global _cvsc_fallback_warned
+    count = len(_cvsc_fallback_dates)
+    if count > 0 and not _cvsc_fallback_warned:
+        min_date = min(_cvsc_fallback_dates)
+        max_date = max(_cvsc_fallback_dates)
+        logger.warning(
+            "CVSC approximation fallback used for %d distinct date(s) (%s to %s)",
+            count,
+            min_date,
+            max_date,
+        )
+        _cvsc_fallback_warned = True
+    return count
+
+
+def _load_cvsc_from_sqlite_with_meta(
+    db_path: str = "database/metrics.db",
+) -> tuple[dict[str, float], str | None]:
+    """Reads (date, cvsc_value) map and MAX(fetched_at) from SQLite cvsc_cache."""
     import sys
     if "/home/ubuntu/projects" not in sys.path:
         sys.path.insert(0, "/home/ubuntu/projects")
@@ -18,14 +51,41 @@ def _load_cvsc_from_sqlite(db_path: str = "database/metrics.db") -> dict[str, fl
     try:
         conn = get_wal_connection(db_path)
         cursor = conn.cursor()
-        cursor.execute("CREATE TABLE IF NOT EXISTS cvsc_cache (date TEXT PRIMARY KEY, cvsc_value REAL, fetched_at TEXT)")
+        cursor.execute(
+            "CREATE TABLE IF NOT EXISTS cvsc_cache "
+            "(date TEXT PRIMARY KEY, cvsc_value REAL, fetched_at TEXT)"
+        )
         cursor.execute("SELECT date, cvsc_value FROM cvsc_cache")
         rows = cursor.fetchall()
+        cursor.execute("SELECT MAX(fetched_at) FROM cvsc_cache")
+        meta_row = cursor.fetchone()
         conn.close()
-        return {row[0]: float(row[1]) for row in rows if row[0] and row[1] is not None}
+        cached = {row[0]: float(row[1]) for row in rows if row[0] and row[1] is not None}
+        max_fetched_at = str(meta_row[0]) if meta_row and meta_row[0] else None
+        return cached, max_fetched_at
     except Exception as e:
         logger.warning(f"Failed to load CVSC from SQLite cache: {e}")
-        return {}
+        return {}, None
+
+
+def _load_cvsc_from_sqlite(db_path: str = "database/metrics.db") -> dict[str, float]:
+    """Reads the cvsc_cache SQLite table into a dict."""
+    cached, _ = _load_cvsc_from_sqlite_with_meta(db_path)
+    return cached
+
+
+def _is_cache_fresh(max_fetched_at: str | None, max_age_hours: float) -> bool:
+    """Returns True if max_fetched_at parses as a timestamp younger than max_age_hours."""
+    if not max_fetched_at or max_age_hours <= 0:
+        return False
+    try:
+        parsed = datetime.fromisoformat(max_fetched_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        age_hours = (datetime.now(timezone.utc) - parsed).total_seconds() / 3600.0
+        return age_hours < max_age_hours
+    except (ValueError, TypeError):
+        return False
 
 
 def _save_cvsc_to_sqlite(cache: dict[str, float], db_path: str = "database/metrics.db"):
@@ -41,7 +101,11 @@ def _save_cvsc_to_sqlite(cache: dict[str, float], db_path: str = "database/metri
         cursor = conn.cursor()
         cursor.execute("CREATE TABLE IF NOT EXISTS cvsc_cache (date TEXT PRIMARY KEY, cvsc_value REAL, fetched_at TEXT)")
         now_str = datetime.now(timezone.utc).isoformat()
-        rows = [(date_str, float(val), now_str) for date_str, val in cache.items() if val is not None]
+        rows = [
+            (date_str, float(val), now_str)
+            for date_str, val in cache.items()
+            if val is not None and not (isinstance(val, float) and math.isnan(val))
+        ]
         cursor.executemany("INSERT OR REPLACE INTO cvsc_cache (date, cvsc_value, fetched_at) VALUES (?, ?, ?)", rows)
         conn.commit()
         conn.close()
@@ -51,7 +115,8 @@ def _save_cvsc_to_sqlite(cache: dict[str, float], db_path: str = "database/metri
 
 def _compute_cvsc_approximation(date_str: str) -> float:
     """Computes hardcoded CVSC approximation value based on historical Cointime growth model."""
-    logger.warning(f"Using CVSC approximation fallback for date {date_str}")
+    _cvsc_fallback_dates.add(date_str)
+    logger.debug(f"Using CVSC approximation fallback for date {date_str}")
     try:
         dt = pd.to_datetime(date_str)
         ref_dt = pd.to_datetime("2015-01-01")
@@ -63,34 +128,73 @@ def _compute_cvsc_approximation(date_str: str) -> float:
     return 10.0 ** log10_val
 
 
-def load_cvsc_cache(db_path: str = "database/metrics.db"):
-    """Loads CVSC data into global cache using a 3-tier fallback chain: SQLite -> bitview API -> in-memory fallback."""
+def load_cvsc_cache(
+    db_path: str = "database/metrics.db",
+    max_age_hours: float = 12.0,
+    force_refresh: bool = False,
+):
+    """
+    Loads CVSC data into global cache with freshness check:
+    1. If not force_refresh and in-memory cache is populated, reuse it.
+    2. Read SQLite cvsc_cache + MAX(fetched_at). Use directly ONLY if not force_refresh,
+       cached is non-empty, and MAX(fetched_at) is parseable and younger than max_age_hours.
+    3. Otherwise fetch fresh cointime_value_stored_cumulative from bitview.space, merge/save
+       back to SQLite, and fall back to stale SQLite cache ONLY if live API fetch fails or
+       returns empty.
+    """
     global _cvsc_cache
-    if _cvsc_cache is not None and len(_cvsc_cache) > 0:
-        return
-    
-    # Tier 1: SQLite local cache
-    cached = _load_cvsc_from_sqlite(db_path)
-    if cached:
-        _cvsc_cache = cached
-        logger.info(f"CVSC cache loaded from SQLite: {len(_cvsc_cache)} days")
+    if force_refresh:
+        reset_cvsc_fallback_tracking()
+    elif _cvsc_cache is not None and len(_cvsc_cache) > 0:
         return
 
-    # Tier 2: bitview.space API with SQLite writeback
+    # Tier 1: SQLite local cache (with TTL freshness check)
+    cached, max_fetched_at = _load_cvsc_from_sqlite_with_meta(db_path)
+    if not force_refresh and cached and _is_cache_fresh(max_fetched_at, max_age_hours):
+        _cvsc_cache = cached
+        reset_cvsc_fallback_tracking()
+        logger.info(
+            "CVSC cache loaded from fresh SQLite (%d days, fetched_at=%s)",
+            len(_cvsc_cache),
+            max_fetched_at,
+        )
+        return
+
+    # Tier 2: bitview.space API with SQLite merge/writeback
     try:
         from quant.components.bitview_client import fetch_series
         df = fetch_series("cointime_value_stored_cumulative")
-        if not df.empty:
-            df['date_str'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
-            _cvsc_cache = dict(zip(df['date_str'], df['value']))
-            logger.info(f"CVSC cache fetched from API: {len(_cvsc_cache)} days")
-            _save_cvsc_to_sqlite(_cvsc_cache, db_path)
-            return
+        if df is not None and not df.empty:
+            df = df.dropna(subset=["value"]).copy()
+            if not df.empty:
+                df["date_str"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+                fresh = {
+                    str(d): float(v)
+                    for d, v in zip(df["date_str"], df["value"])
+                }
+                merged = dict(cached)
+                merged.update(fresh)
+                _cvsc_cache = merged
+                reset_cvsc_fallback_tracking()
+                logger.info(f"CVSC cache fetched from API: {len(fresh)} days (total {len(_cvsc_cache)})")
+                _save_cvsc_to_sqlite(_cvsc_cache, db_path)
+                return
     except Exception as e:
         logger.warning(f"Failed to fetch CVSC from API: {e}")
 
-    # Tier 3: In-memory fallback dict
+    # Tier 3: Fall back to stale SQLite cache if available, else empty dict
+    if cached:
+        _cvsc_cache = cached
+        reset_cvsc_fallback_tracking()
+        logger.warning(
+            "Using stale SQLite CVSC cache (%d days, fetched_at=%s) after API fetch failure",
+            len(_cvsc_cache),
+            max_fetched_at,
+        )
+        return
+
     _cvsc_cache = {}
+    reset_cvsc_fallback_tracking()
 
 
 def compute_cvsc_norm(date: str, db_path: str = "database/metrics.db") -> float:
@@ -248,36 +352,69 @@ def load_rescale_method(metric_name: str, db_path: str = "database/metrics.db") 
     return "none"
 
 
-def expanding_window_rescale(series: pd.Series) -> pd.Series:
+def expanding_window_rescale(series: pd.Series, start_idx: int = 0) -> pd.Series:
     """
     Applies causal expanding-window percentile rescaling to a normalized score series.
     For each point t, uses only data up to t-1 to compute p2.5, p50, p97.5,
     then maps raw value to [-2, +2] via piecewise linear interpolation.
+    When `start_idx > 0`, only indices >= max(180, start_idx) are rescaled (using full
+    prior history [0..i-1]), accelerating incremental runs with zero lookahead.
     """
-    result = pd.Series(index=series.index, dtype=float)
-    for i in range(len(series)):
-        if i < 180:
-            result.iloc[i] = series.iloc[i]
+    vals = series.to_numpy(dtype=float)
+    out = vals.copy()
+    loop_start = max(180, start_idx)
+    for i in range(loop_start, len(vals)):
+        raw_val = vals[i]
+        hist = vals[:i]
+        valid = hist[~np.isnan(hist)]
+        if len(valid) == 0 or np.isnan(raw_val):
+            out[i] = float("nan")
             continue
-        raw_val = series.iloc[i]
-        hist = series.iloc[:i]
-        p2_5 = float(hist.quantile(0.025))
-        p50 = float(hist.quantile(0.50))
-        p97_5 = float(hist.quantile(0.975))
-        
+        p2_5, p50, p97_5 = np.quantile(valid, [0.025, 0.50, 0.975])
+
         if abs(p97_5 - p2_5) < 1e-12:
-            result.iloc[i] = 0.0
+            out[i] = 0.0
         elif raw_val <= p2_5:
-            result.iloc[i] = -2.0
+            out[i] = -2.0
         elif raw_val >= p97_5:
-            result.iloc[i] = 2.0
+            out[i] = 2.0
         elif raw_val < p50:
             denom = p50 - p2_5
-            result.iloc[i] = -2.0 if abs(denom) < 1e-12 else -2.0 + 2.0 * (raw_val - p2_5) / denom
+            out[i] = -2.0 if abs(denom) < 1e-12 else -2.0 + 2.0 * (raw_val - p2_5) / denom
         else:
             denom = p97_5 - p50
-            result.iloc[i] = 0.0 if abs(denom) < 1e-12 else 0.0 + 2.0 * (raw_val - p50) / denom
-    return result
+            out[i] = 0.0 if abs(denom) < 1e-12 else 0.0 + 2.0 * (raw_val - p50) / denom
+    return pd.Series(out, index=series.index, dtype=float)
+
+
+def rescale_with_causal_history(
+    df: pd.DataFrame,
+    start_date: str | None = None,
+) -> pd.DataFrame:
+    """
+    Applies causal expanding_window_rescale over the full historical DataFrame
+    (using only t-1 prior history at every point) and THEN filters to rows
+    strictly after `start_date` for incremental storage.
+    """
+    if df is None or df.empty:
+        return df
+    if "normalized_value" not in df.columns:
+        return df[df["date"] > start_date] if start_date else df
+
+    start_idx = 0
+    if start_date:
+        target_mask = df["date"] > start_date
+        if not target_mask.any():
+            return df.iloc[0:0].copy()
+        start_idx = int(np.argmax(target_mask.to_numpy()))
+
+    df = df.copy()
+    df["normalized_value"] = expanding_window_rescale(
+        df["normalized_value"].fillna(0), start_idx=start_idx
+    )
+    if start_date:
+        df = df[df["date"] > start_date].copy()
+    return df
 
 def load_vol_ratios(db_path: str):
     """Computes rolling 1-year price volatility causally and caches vol ratios."""
