@@ -20,22 +20,22 @@
     "avg_return": 78.47
   },
   "test": {
-    "trades": 2,
-    "win_rate": 50.0,
-    "sharpe": 0.33,
-    "cagr": 4.2,
-    "max_dd": -17.9,
+    "trades": 3,
+    "win_rate": 33.3,
+    "sharpe": 0.15,
+    "cagr": 1.0,
+    "max_dd": -20.0,
     "avg_hold": 77,
-    "avg_return": 3.13
+    "avg_return": 1.25
   },
   "full": {
-    "trades": 12,
-    "win_rate": 58.3,
-    "sharpe": 1.25,
-    "cagr": 52.7,
+    "trades": 13,
+    "win_rate": 53.8,
+    "sharpe": 1.21,
+    "cagr": 49.9,
     "max_dd": -35.6,
-    "avg_hold": 119,
-    "avg_return": 62.69
+    "avg_hold": 116,
+    "avg_return": 57.67
   },
-  "degradation": -76.3
+  "degradation": -89.2
 }
